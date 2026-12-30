@@ -71,10 +71,14 @@ can be had. A colour is only offered in the materials X3D stocks it in: silk gol
   that went for each.
 * Ordering the same quote twice is one order: each is asked for under a name made of the quote. So an order that was
   cancelled needs a new quote.
-* **X3D gives 30 prices an hour** to an account, and each different part takes three: one to quote it, one to show the
-  total, and one as it is ordered.
-* PartCAD gives a plugin three minutes to answer. A cart of many parts can need more: `PC_PLUGIN_QUERY_TIMEOUT=600`, and
-  if it is cut off, order the same quote again, which goes on where it stopped.
+* **X3D gives 30 prices an hour** to an account, starting anew on the hour, and prices one model at a time. A cart that
+  needs more takes until the next hour: `pc supply quote` says how far it is and when it goes on, waits, and asks for
+  the rest alone. Ctrl-C stops it, and `--no-wait` fails instead of waiting. The editor's Buy tab fills in the same way.
+* Each different part takes two of those: one to quote it, and one as it is ordered, to hold the order to the total you
+  agreed to. An order within the hour of its quote shows you that quote's total, and asks for no price for that.
+* X3D takes 120 orders an hour, 30 with a test key. An order of more parts than that waits in the same way, and what is
+  ordered by then stands: if you stop it there, order the same quote again, which orders nothing twice.
+* A PartCAD that cannot wait yet is told why there is no quote, and when X3D gives prices again.
 
 ## Parameters
 

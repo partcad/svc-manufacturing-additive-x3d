@@ -14,6 +14,10 @@ sent.
 An X3D order is of one model. A cart of several parts is several orders, each
 with postage of its own, and the quote says so.
 
+X3D gives an account thirty prices an hour, and takes so many orders. A cart that
+needs more is not refused: the script says what it has and when X3D's next hour begins, and
+PartCAD asks it again then, for the rest alone ('printing.later').
+
 The API is X3D's public one (https://x3dstudios.com/docs/api).
 """
 
@@ -33,6 +37,10 @@ KEYS_PAGE = "/profile#api"
 QUOTE_PREFIX = "x3d1"
 # X3D gives its quotes a day.
 QUOTE_HOURS = 24
+# X3D's limit is of an hour. A price that was asked for within it is told again
+# before anything is ordered, rather than spending another on it.
+FRESH = 3600.0
+PRICES_AN_HOUR = 30
 
 PLASTIC = "//pub/std/manufacturing/material/plastic:"
 
@@ -75,7 +83,8 @@ ITS_OWN = {
 
 NOTE = "Print it the way up it is in the file."
 
-# An order is not begun with less of the script's time left than this, in seconds.
+# An order is not begun with less of the script's time left than this, in seconds, nor a
+# price asked for by somebody who can wait for it.
 ENOUGH = 45.0
 
 
@@ -199,7 +208,9 @@ def price(api, fields: dict, file=None) -> dict:
             if e.code != "still_weighing":
                 raise
             if wait + 5.0 > api.left():
-                raise Refused("X3D is still working out what it takes to print: ask again in a few minutes")
+                raise printing.Later(
+                    "X3D is still working out what it takes to print: ask again in a few minutes", wait
+                )
             api.sleep(wait)
     where = "X3D's quote"
     applied = printing.need(quoted, "applied", dict, where)
@@ -241,6 +252,43 @@ def destination(request: dict) -> tuple:
     return country or "US", bool(country)
 
 
+class Prices:
+    """X3D's prices, each asked for once: those of the last time, and those asked for since.
+
+    By what is priced and not by the part's name, so two parts that are one model
+    in one plastic, as many of each, are one price.
+    """
+
+    def __init__(self, api, request: dict, known: dict, hours: float):
+        self.api = api
+        self.patient = printing.can_wait(request)
+        self.kept = {}
+        for what, one in (known.get("priced") or {}).items():
+            if 0 <= time.time() - one["t"] < hours * 3600.0:
+                self.kept[what] = one
+
+    def of(self, fields: dict, file=None) -> dict:
+        what = printing.digest(fields, file[1] if file else b"")
+        if what not in self.kept:
+            if self.patient and self.api.left() < ENOUGH:
+                raise printing.Later("there was no time left to price it in", 1.0)
+            self.kept[what] = {"t": int(time.time()), "p": price(self.api, fields, file)}
+        return self.kept[what]["p"]
+
+    def oldest(self) -> float:
+        return min([one["t"] for one in self.kept.values()] or [int(time.time())])
+
+
+def so_far(done: int, of: int, what: str, e: Refused) -> str:
+    """How far a cart is, and why it is no further."""
+    said = "%d of %d %s" % (done, of, what)
+    if not isinstance(e, printing.ApiError):
+        return said
+    if what == "priced":
+        return "%s, and X3D gives %d prices an hour" % (said, PRICES_AN_HOUR)
+    return "%s, and X3D takes no more this hour" % said
+
+
 def quote(request: dict) -> dict:
     """The price of the cart, postage included, and the id to order it by."""
     parameters = request.get("parameters") or {}
@@ -259,13 +307,19 @@ def quote(request: dict) -> dict:
         fields = dict(fields_of(part, parameters, package), country=country)
         ready.append((label, fields, (printing.file_name(label, "stl"), mesh.stl(), "model/stl")))
 
+    whose = printing.fingerprint(api.key)
+    # Half a day old at most, so that there is as much of it left to order it in.
+    prices = Prices(api, request, printing.resumed(request, whose), QUOTE_HOURS / 2.0)
     lines, said, total, currency = [], [], 0, None
     for label, fields, file in ready:
         try:
-            priced = price(api, fields, file)
+            priced = prices.of(fields, file)
         except NotLoggedIn:
             raise
         except Refused as e:
+            if printing.can_wait(request) and printing.wait_after(e) is not None:
+                known = so_far(len(lines), len(ready), "priced", e)
+                return printing.later(request, e, known, whose, priced=prices.kept)
             raise Refused("%s: %s" % (label, e))
         if currency not in (None, priced["currency"]):
             raise printing.Unanswered("X3D priced one part in %s and another in %s" % (currency, priced["currency"]))
@@ -283,10 +337,11 @@ def quote(request: dict) -> dict:
         )
     if api.key.startswith("x3d_test_"):
         message += ". With a test key: an order of it prints nothing and charges nothing"
-    record = {"t": round(time.time()), "k": printing.fingerprint(api.key), "c": country, "m": currency, "l": lines}
+    record = {"t": prices.oldest(), "k": whose, "c": country, "m": currency, "l": lines}
     return {
         "qos": (request.get("cart") or {}).get("qos"),
         "price": total / 100.0,
+        "prices": {name: line["p"] / 100.0 for name, line in zip(printing.names_of(request), lines)},
         "currency": currency,
         "cartId": printing.encode_quote(QUOTE_PREFIX, record),
         "message": message,
@@ -321,13 +376,32 @@ def order(request: dict) -> dict:
 
     Each is asked for under a name made of the quote and its line, so that the
     same quote ordered twice is one order. An order X3D takes for more than it
-    had just quoted is cancelled, and so are those before it.
+    had just quoted is cancelled, and so are those before it - those of the hours
+    before too, where the orders are more than X3D takes in one.
     """
     allowed = printing.agreed(request)
-    parameters = request.get("parameters") or {}
-    record = printing.decode_quote(QUOTE_PREFIX, request.get("cartId"), QUOTE_HOURS)
-    api = connect(parameters)
-    if record["k"] != printing.fingerprint(api.key):
+    api = connect(request.get("parameters") or {})
+    known = printing.resumed(request, printing.fingerprint(api.key))
+    placed = list(known.get("placed") or [])
+    before = (request.get("resume") or {}).get("placed")
+    if before and not placed:
+        raise Refused(
+            "%s were ordered with another X3D key, and stand: see %s/profile"
+            % (", ".join(one["code"] for one in before), api.base)
+        )
+    try:
+        return go_on(request, allowed, api, known, placed)
+    except Refused as e:
+        # Whatever it was, what was ordered before it is not left standing unsaid.
+        raise Refused("%s%s" % (e, undo(api, placed))) if placed else e
+
+
+def go_on(request: dict, allowed, api, known: dict, placed: list) -> dict:
+    """'order()' from where it was left: 'placed' is what was ordered by then, and what is ordered here is added to it."""
+    whose = printing.fingerprint(api.key)
+    # One that is being ordered is not too old to go on with.
+    record = printing.decode_quote(QUOTE_PREFIX, request.get("cartId"), QUOTE_HOURS * (3 if known else 1))
+    if record["k"] != whose:
         raise Refused("this quote was made with another X3D key: quote again")
     required = ["name", "line1", "city", "zip", "country"]
     if record["c"] in STATES:
@@ -341,9 +415,22 @@ def order(request: dict) -> dict:
         )
 
     currency = record["m"]
+    if allowed is None and 0 <= time.time() - record["t"] < FRESH:
+        total = sum(line["p"] for line in record["l"])
+        said = "; ".join("%s: %s" % (line["n"], printing.dollars(line["p"], currency)) for line in record["l"])
+        said += " to %s. What X3D quoted within the hour: it is asked again before anything is ordered" % (
+            printing.place(address)
+        )
+        return {"dryRun": True, "total": total / 100.0, "currency": currency, "message": said}
+
+    prices = Prices(api, request, known, QUOTE_HOURS)
     priced = []
     for line in record["l"]:
-        now = price(api, dict(line["f"], modelUrl=line["u"]))
+        try:
+            now = prices.of(dict(line["f"], modelUrl=line["u"]))
+        except Refused as e:
+            what = so_far(len(priced), len(record["l"]), "priced", e) + ("" if placed else ". Nothing is ordered yet")
+            return printing.later(request, e, what, whose, priced=prices.kept, placed=placed)
         if now["currency"] != currency:
             raise Refused("X3D now prices it in %s, not in %s: quote again" % (now["currency"], currency))
         priced.append(now)
@@ -362,22 +449,29 @@ def order(request: dict) -> dict:
             "it comes to %s now, more than the %s agreed to: nothing was ordered"
             % (printing.dollars(total, currency), printing.dollars(cap, currency))
         )
-    placed = []
     for number, (line, now) in enumerate(zip(record["l"], priced)):
+        if number < len(placed):
+            continue
         try:
             taken = place_one(api, line, now, address, printing.order_key(request["cartId"], number))
         except Refused as e:
-            raise Refused("%s: %s%s" % (line["n"], e, undo(api, placed)))
+            # A card X3D could not charge ten times is not mended by waiting.
+            hopeless = isinstance(e, printing.ApiError) and e.code == "too_many_unpaid_orders"
+            if printing.can_wait(request) and printing.wait_after(e) is not None and not hopeless:
+                said = so_far(len(placed), len(priced), "ordered", e)
+                if placed:
+                    said += " (%s)" % ", ".join(one["code"] for one in placed)
+                return printing.later(request, e, said, whose, priced=prices.kept, placed=placed)
+            raise Refused("%s: %s%s" % (line["n"], e, "" if placed else undo(api, placed)))
         placed.append(taken)
         if taken["cents"] > now["cents"] or taken["currency"] != currency or taken["estimated"]:
             raise Refused(
-                "%s: X3D took the order at %s%s, not at the %s it had quoted%s"
+                "%s: X3D took the order at %s%s, not at the %s it had quoted"
                 % (
                     line["n"],
                     printing.dollars(taken["cents"], taken["currency"]),
                     ", as an estimate it may still raise" if taken["estimated"] else "",
                     printing.dollars(now["cents"], currency),
-                    undo(api, placed),
                 )
             )
     unpaid = [one for one in placed if not one["paid"]]
@@ -400,8 +494,9 @@ def order(request: dict) -> dict:
 def place_one(api, line: dict, now: dict, address: dict, key: str) -> dict:
     """Place one order, or find that it was placed: X3D gives the same answer to the same key."""
     if api.left() < ENOUGH:
-        raise Refused(
-            "there was no time left to order it in: PC_PLUGIN_QUERY_TIMEOUT gives a plugin more than its 180 seconds"
+        raise printing.Later(
+            "there was no time left to order it in: PC_PLUGIN_QUERY_TIMEOUT gives a plugin more than its 180 seconds",
+            1.0,
         )
     fields = dict(
         line["f"],

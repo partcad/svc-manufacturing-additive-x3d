@@ -6,8 +6,10 @@
 """X3D's plugin against a made-up X3D: the shapes are the ones its documentation shows, and nothing reaches it."""
 
 import copy
+import json
 import os
 import runpy
+import time
 
 import printing
 import pytest
@@ -276,10 +278,29 @@ def test_a_model_still_being_weighed_is_asked_about_again(service, there, cart, 
         x3d.quote(cart())
 
 
-def test_a_dry_run_prices_it_again_and_orders_nothing(service, there, cart):
+def test_a_dry_run_within_the_hour_tells_the_price_there_is(service, there, cart):
+    """X3D gives thirty an hour, and asks nobody whether one was for a dry run."""
+    request = cart(parts=("a", "b"), count=2)
+    quoted = x3d.quote(request)
+    asked = len(service.asked)
+    said = x3d.order(ordering(request, quoted, dryRun=True))
+    assert (said["total"], said["currency"], said["dryRun"]) == (34.0, "USD", True)
+    assert "a: $17.00; b: $17.00 to " in said["message"] and "Austin, TX, 78701, US" in said["message"]
+    assert "asked again before anything is ordered" in said["message"]
+    assert len(service.asked) == asked
+
+
+def later_on(monkeypatch, seconds):
+    """Have it be so many seconds later."""
+    now = time.time()
+    monkeypatch.setattr(x3d.time, "time", lambda: now + seconds)
+
+
+def test_a_dry_run_later_on_prices_it_again_and_orders_nothing(service, there, cart, monkeypatch):
     request = cart()
     quoted = x3d.quote(request)
     there.cost = 19
+    later_on(monkeypatch, 3700)
     said = x3d.order(ordering(request, quoted, dryRun=True))
     assert (said["total"], said["currency"], said["dryRun"]) == (19.0, "USD", True)
     assert "Austin, TX, 78701, US" in said["message"]
@@ -411,6 +432,156 @@ def test_an_order_nobody_answered_for_may_have_been_placed(service, there, cart,
         x3d.order(ordering(request, quoted, maxTotal=17.0, currency="USD"))
     keys = {one["headers"]["Idempotency-Key"] for one in service.requests("POST", "/api/print/orders")}
     assert len(service.requests("POST", "/api/print/orders")) == 2 and len(keys) == 1
+
+
+#
+# X3D's limits: so many prices an hour, and so many orders
+#
+
+HOUR_IS_OVER = (429, {"error": "Limit reached: 30 an hour. Try again in 12 minutes."}, {"Retry-After": "720"})
+
+
+def rationed(service, route, answer, allowed):
+    """Have X3D answer so many of a request, and then that it is the last of the hour; 'allowed.append(n)' allows more."""
+
+    def ration(asked):
+        if not allowed or allowed[-1] <= 0:
+            return HOUR_IS_OVER
+        allowed[-1] -= 1
+        return answer(asked)
+
+    service.routes[route] = ration
+    return allowed
+
+
+def of_different_sizes(request, step):
+    """The parts of a cart, no two of them one model."""
+    for number, part in enumerate(request["cart"]["parts"].values()):
+        part["binary"] = step(60.0 + number)
+    return request
+
+
+def prices_asked(service):
+    return len([one for one in service.requests("POST", "/api/print/quotes")])
+
+
+def test_a_cart_of_more_than_an_hours_prices_goes_on_the_next_hour(service, there, cart, step):
+    allowed = rationed(service, "POST /api/print/quotes", there.quote, [2])
+    request = dict(of_different_sizes(cart(parts=("a", "b", "c")), step), canWait=True)
+    said = x3d.quote(request)
+    assert said["retryAfter"] == 720.0 and "price" not in said
+    assert said["message"] == "2 of 3 priced, and X3D gives 30 prices an hour"
+    # What it hands back is plain, says nothing of the key, and is all it needs.
+    known = json.loads(json.dumps(said["resume"]))
+    assert KEY not in json.dumps(known)
+
+    allowed.append(5)
+    quoted = x3d.quote(dict(request, resume=known))
+    assert quoted["price"] == 51.0 and quoted["prices"] == {"//here:%s" % name: 17.0 for name in "abc"}
+    # One price each, and the one that was refused.
+    assert prices_asked(service) == 4
+    assert x3d.order(ordering(request, quoted, maxTotal=51.0, currency="USD"))["orderId"] == "X3D-1, X3D-2, X3D-3"
+
+
+def test_somebody_who_cannot_wait_is_told_when_x3d_has_prices_again(service, there, cart):
+    rationed(service, "POST /api/print/quotes", there.quote, [0])
+    with pytest.raises(Refused, match="bracket: X3D refused: Limit reached: 30 an hour. Try again in 12 minutes."):
+        x3d.quote(cart())
+
+
+def test_what_another_account_was_told_is_no_price_of_this_one(service, there, cart):
+    allowed = rationed(service, "POST /api/print/quotes", there.quote, [1])
+    request = dict(cart(parts=("a",)), canWait=True)
+    request["cart"]["parts"]["//here:b"] = dict(request["cart"]["parts"]["//here:a"], count=2)
+    known = x3d.quote(request)["resume"]
+    allowed.append(5)
+    mine = dict(request, parameters=dict(request["parameters"], apiKey="x3d_live_other"), resume=known)
+    x3d.quote(mine)
+    assert prices_asked(service) == 4
+
+
+def test_prices_that_are_half_a_day_old_are_asked_for_again(service, there, cart, step, monkeypatch):
+    allowed = rationed(service, "POST /api/print/quotes", there.quote, [1])
+    request = dict(of_different_sizes(cart(parts=("a", "b")), step), canWait=True)
+    known = x3d.quote(request)["resume"]
+    allowed.append(5)
+    later_on(monkeypatch, 13 * 3600)
+    monkeypatch.setattr(printing, "LASTS", 14 * 3600.0)
+    x3d.quote(dict(request, resume=known))
+    assert prices_asked(service) == 4
+
+
+def test_two_parts_that_are_one_model_are_one_price_and_two_orders(service, there, cart):
+    request = cart(parts=("left", "right"))
+    quoted = x3d.quote(request)
+    assert quoted["price"] == 34.0 and prices_asked(service) == 1
+    assert x3d.order(ordering(request, quoted, maxTotal=34.0, currency="USD"))["orderId"] == "X3D-1, X3D-2"
+
+
+def test_a_cart_there_is_no_time_for_goes_on_at_once(service, there, cart, monkeypatch):
+    monkeypatch.setattr(printing, "LASTS", 40.0)
+    said = x3d.quote(dict(cart(), canWait=True))
+    assert said["retryAfter"] == 1.0 and said["message"] == "0 of 1 priced" and not service.asked
+
+
+def test_an_order_waits_for_the_prices_it_is_checked_at_and_orders_nothing_before(service, there, cart, step):
+    request = of_different_sizes(cart(parts=("a", "b")), step)
+    quoted = x3d.quote(request)
+    allowed = rationed(service, "POST /api/print/quotes", there.quote, [1])
+    asked = ordering(request, quoted, maxTotal=34.0, currency="USD", canWait=True)
+    said = x3d.order(asked)
+    assert said["message"] == "1 of 2 priced, and X3D gives 30 prices an hour. Nothing is ordered yet"
+    assert not service.requests("POST", "/api/print/orders")
+    allowed.append(1)
+    assert x3d.order(dict(asked, resume=said["resume"]))["orderId"] == "X3D-1, X3D-2"
+
+
+def test_a_cart_of_more_than_an_hours_orders_goes_on_the_next_hour(service, there, cart):
+    request = cart(parts=("a", "b", "c"))
+    quoted = x3d.quote(request)
+    allowed = rationed(service, "POST /api/print/orders", there.order, [2])
+    asked = ordering(request, quoted, maxTotal=51.0, currency="USD", canWait=True)
+    said = x3d.order(asked)
+    assert said["retryAfter"] == 720.0
+    assert said["message"] == "2 of 3 ordered, and X3D takes no more this hour (X3D-1, X3D-2)"
+    before = prices_asked(service)
+    allowed.append(1)
+    done = x3d.order(dict(asked, resume=json.loads(json.dumps(said["resume"]))))
+    assert (done["orderId"], done["total"]) == ("X3D-1, X3D-2, X3D-3", 51.0)
+    # Two, the one that was refused, and that one again. And no price asked for twice.
+    assert len(service.requests("POST", "/api/print/orders")) == 4 and prices_asked(service) == before
+
+
+def test_orders_of_the_hour_before_one_that_failed_are_cancelled(service, there, cart):
+    request = cart(parts=("a", "b"))
+    quoted = x3d.quote(request)
+    rationed(service, "POST /api/print/orders", there.order, [1])
+    asked = ordering(request, quoted, maxTotal=34.0, currency="USD", canWait=True)
+    known = x3d.order(asked)["resume"]
+    service.routes["POST /api/print/orders"] = (402, {"code": "over_limit", "error": "Over the month's limit."})
+    with pytest.raises(Refused, match="b: X3D refused: Over the month's limit.*X3D-1 was cancelled"):
+        x3d.order(dict(asked, resume=known))
+    # And one there is no key for any more is not left unsaid.
+    other = dict(asked["parameters"], apiKey="x3d_live_other")
+    with pytest.raises(Refused, match="X3D-1 were ordered with another X3D key, and stand"):
+        x3d.order(dict(asked, resume=known, parameters=other))
+
+
+def test_an_order_nobody_can_wait_for_is_cancelled(service, there, cart):
+    request = cart(parts=("a", "b"))
+    quoted = x3d.quote(request)
+    rationed(service, "POST /api/print/orders", there.order, [1])
+    with pytest.raises(Refused, match="b: X3D refused: Limit reached.*X3D-1 was cancelled"):
+        x3d.order(ordering(request, quoted, maxTotal=34.0, currency="USD"))
+
+
+def test_a_card_that_is_not_charged_is_not_waited_for(service, there, cart):
+    request = cart()
+    quoted = x3d.quote(request)
+    unpaid = {"code": "too_many_unpaid_orders", "error": "Pay the ones you have."}
+    service.routes["POST /api/print/orders"] = (429, unpaid, {"Retry-After": "900"})
+    with pytest.raises(Refused, match="Pay the ones you have.*Nothing was ordered"):
+        x3d.order(ordering(request, quoted, maxTotal=17.0, currency="USD", canWait=True))
 
 
 class Browser:
