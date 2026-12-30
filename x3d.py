@@ -381,7 +381,8 @@ def order(request: dict) -> dict:
                 )
             )
     unpaid = [one for one in placed if not one["paid"]]
-    message = " ".join(one["message"] for one in placed if one["message"]) or summary
+    # Each order says the same of itself, most of the time: once is enough.
+    message = " ".join(dict.fromkeys(one["message"] for one in placed if one["message"])) or summary
     if unpaid:
         message = "Ordered and NOT paid for, and X3D prints nothing until it is: %s. %s" % (
             ", ".join("%s at %s" % (one["code"], one["url"]) for one in unpaid),

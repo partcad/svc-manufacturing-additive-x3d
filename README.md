@@ -4,7 +4,8 @@
 ASA or TPU and shipped to 25 countries. It needs PartCAD 0.10.165 or later, the first where a provider says what it
 prints on.
 
-**Not tried against X3D itself yet**: see [what has not been checked](#what-has-not-been-checked) before you order.
+**Tried against X3D with a test key, and never with a live one**: see [what has been checked, and what has
+not](#what-has-been-checked-and-what-has-not) before you order.
 
 ```shell
 pc qual test -f manufacturability bracket   # would X3D print it?
@@ -49,8 +50,12 @@ The package declares every colour X3D stocks, under the name X3D sells it by, an
 parts:
   knob:
     parameters:
-      color: {type: string, default: "x3d:silk-gold"}
+      color: {type: string, default: "//x3d:silk-gold"}
 ```
+
+The colour is given by its full name: `//x3d` is this package, imported as `x3d` by the package PartCAD runs in. A part
+that is not the print of another (`source:`) and says `x3d:silk-gold` instead is compared as it is written, matches nothing,
+and is quoted by nobody, without a word.
 
 A plain `red` or `black` is taken as well where X3D has one, though PartCAD counts it as a picture and not a colour that
 can be had. A colour is only offered in the materials X3D stocks it in: silk gold is a PLA.
@@ -66,6 +71,8 @@ can be had. A colour is only offered in the materials X3D stocks it in: silk gol
   that went for each.
 * Ordering the same quote twice is one order: each is asked for under a name made of the quote. So an order that was
   cancelled needs a new quote.
+* **X3D gives 30 prices an hour** to an account, and each different part takes three: one to quote it, one to show the
+  total, and one as it is ordered.
 * PartCAD gives a plugin three minutes to answer. A cart of many parts can need more: `PC_PLUGIN_QUERY_TIMEOUT=600`, and
   if it is cut off, order the same quote again, which goes on where it stopped.
 
@@ -82,11 +89,20 @@ can be had. A colour is only offered in the materials X3D stocks it in: silk gol
 The address and the phone number come from the `user:` section of PartCAD's configuration. Without a country there, a
 quote is for the United States and says so.
 
-## What has not been checked
+## What has been checked, and what has not
 
-This was written from X3D's documentation as of 29 December 2026, and is tested against a made-up X3D that answers what
-that documentation shows. **Nothing was sent to X3D itself**: no key was used, no price was quoted, and nothing was
-ordered. Before relying on it, log in with a test key, quote `bracket` and order it.
+Run against X3D itself on 30 December 2026, with a test key and PartCAD 0.10.166:
+
+* logging in, with that key and with a wrong one;
+* prices, of `bracket` and of a part in each of the other four materials, with layers of 0.12 and 0.2 mm and an infill of
+  15% to 40%: X3D said it would print each at just that;
+* orders: of one part, of two parts as two orders, and of one quote twice, which made one order;
+* cancelling them, after which the same quote is refused rather than taken for ordered.
+
+**No live key was used**, so paying by card and by a payment link are written from X3D's documentation alone, and
+**nothing has been printed**: whether a print comes out as the analysis says is not known. Of the colours, black, silk
+gold, desert sand CF, teal green and clear purple were asked for; the others are the ones X3D's documentation listed on 29
+December 2026.
 
 Not known, and stated in none of this: which version of its slicer X3D runs, and how it cools what it prints. `h2s`
 says nothing of cooling, so an analysis of warpage (`pc cae warpage`) needs the part's own figures.
