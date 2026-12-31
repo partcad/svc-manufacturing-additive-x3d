@@ -638,6 +638,8 @@ class Browser:
     def __init__(self, key):
         self.key = key
         self.asked = None
+        # What was handed over with 'pc login --set'.
+        self.values = {}
 
     def open_browser(self, **asked):
         self.asked = asked
@@ -656,6 +658,20 @@ def test_logging_in_takes_a_key_x3d_takes(service, there):
     service.routes["GET /api/print/orders"] = (401, {"code": "invalid_api_key", "error": "Not one we know."})
     with pytest.raises(printing.NotLoggedIn, match="Not one we know"):
         x3d.login({"parameters": parameters}, Browser("x3d_live_no"))
+
+
+def test_a_key_that_is_handed_over_takes_the_place_of_the_one_there_is(service, there):
+    parameters = {"apiUrl": service.url, "apiKey": KEY}
+    handing = Browser("x3d_live_new")
+    handing.values = {"apiKey": "x3d_live_new"}
+    said = x3d.login({"parameters": parameters}, handing)
+    assert said["parameters"] == {"apiKey": "x3d_live_new"} and "live key" in said["message"]
+    # One that does not work is said, rather than the one there is taken for it.
+    service.routes["GET /api/print/orders"] = lambda asked: (
+        (200, {"orders": []}) if KEY in str(asked) else (401, {"code": "invalid_api_key", "error": "Not one we know."})
+    )
+    with pytest.raises(printing.NotLoggedIn, match="Not one we know"):
+        x3d.login({"parameters": parameters}, handing)
 
 
 def test_without_a_key_it_says_to_log_in(cart):
