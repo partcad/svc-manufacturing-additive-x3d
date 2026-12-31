@@ -129,7 +129,7 @@ says nothing of cooling, so an analysis of warpage (`pc cae warpage`) needs the 
 ## Tests
 
 ```shell
-pip install pytest PyYAML cadquery-ocp-novtk    # the last for the tests of a model, skipped without it
+pip install pytest PyYAML cadquery-ocp-novtk==7.9.3.1.1    # the last for the tests of a model, skipped without it
 pytest
 ```
 
