@@ -14,9 +14,10 @@ sent.
 An X3D order is of one model. A cart of several parts is several orders, each
 with postage of its own, and the quote says so.
 
-X3D gives an account thirty prices an hour, and takes so many orders. A cart that
-needs more is not refused: the script says what it has and when X3D's next hour begins, and
-PartCAD asks it again then, for the rest alone ('printing.later').
+X3D gives an account thirty prices an hour, takes so many orders, and has none for a
+model it is still slicing. The script waits for none of it: it says what it has and when
+to go on, and PartCAD hands it that back the next time it asks, for the rest alone
+('printing.later').
 
 The API is X3D's public one (https://x3dstudios.com/docs/api).
 """
@@ -183,11 +184,11 @@ def test(request: dict) -> dict:
 #
 
 
-def connect(parameters: dict) -> printing.Api:
+def connect(parameters: dict, waits: bool = True) -> printing.Api:
     key = str(parameters.get("apiKey") or "").strip()
     if not key:
         raise NotLoggedIn("there is no API key of your X3D account here: 'pc login' takes one")
-    api = printing.Api("X3D", str(parameters.get("apiUrl") or URL), {"Authorization": "Bearer " + key})
+    api = printing.Api("X3D", str(parameters.get("apiUrl") or URL), {"Authorization": "Bearer " + key}, waits=waits)
     api.key = key
     return api
 
@@ -207,7 +208,7 @@ def price(api, fields: dict, file=None) -> dict:
             wait = min(max(e.retry_after or 10.0, 2.0), 30.0)
             if e.code != "still_weighing":
                 raise
-            if wait + 5.0 > api.left():
+            if not api.waits or wait + 5.0 > api.left():
                 raise printing.Later(
                     "X3D is still working out what it takes to print: ask again in a few minutes", wait
                 )
@@ -259,9 +260,8 @@ class Prices:
     in one plastic, as many of each, are one price.
     """
 
-    def __init__(self, api, request: dict, known: dict, hours: float):
+    def __init__(self, api, known: dict, hours: float):
         self.api = api
-        self.patient = printing.can_wait(request)
         self.kept = {}
         for what, one in (known.get("priced") or {}).items():
             if 0 <= time.time() - one["t"] < hours * 3600.0:
@@ -270,7 +270,8 @@ class Prices:
     def of(self, fields: dict, file=None) -> dict:
         what = printing.digest(fields, file[1] if file else b"")
         if what not in self.kept:
-            if self.patient and self.api.left() < ENOUGH:
+            if not self.api.waits and not self.api.time_for(ENOUGH):
+                # Everything it has is kept, so it goes on from there.
                 raise printing.Later("there was no time left to price it in", 1.0)
             self.kept[what] = {"t": int(time.time()), "p": price(self.api, fields, file)}
         return self.kept[what]["p"]
@@ -282,7 +283,7 @@ class Prices:
 def so_far(done: int, of: int, what: str, e: Refused) -> str:
     """How far a cart is, and why it is no further."""
     said = "%d of %d %s" % (done, of, what)
-    if not isinstance(e, printing.ApiError):
+    if not isinstance(e, printing.ApiError) or e.status != 429:
         return said
     if what == "priced":
         return "%s, and X3D gives %d prices an hour" % (said, PRICES_AN_HOUR)
@@ -292,7 +293,7 @@ def so_far(done: int, of: int, what: str, e: Refused) -> str:
 def quote(request: dict) -> dict:
     """The price of the cart, postage included, and the id to order it by."""
     parameters = request.get("parameters") or {}
-    api = connect(parameters)
+    api = connect(parameters, waits=not printing.non_blocking(request))
     country, told = destination(request)
     most = MOST.get(country, MOST_ANYWHERE)
     package = printing.package_of(request)
@@ -309,7 +310,7 @@ def quote(request: dict) -> dict:
 
     whose = printing.fingerprint(api.key)
     # Half a day old at most, so that there is as much of it left to order it in.
-    prices = Prices(api, request, printing.resumed(request, whose), QUOTE_HOURS / 2.0)
+    prices = Prices(api, printing.resumed(request, whose), QUOTE_HOURS / 2.0)
     lines, said, total, currency = [], [], 0, None
     for label, fields, file in ready:
         try:
@@ -317,10 +318,10 @@ def quote(request: dict) -> dict:
         except NotLoggedIn:
             raise
         except Refused as e:
-            if printing.can_wait(request) and printing.wait_after(e) is not None:
+            if printing.goes_on(request, e):
                 known = so_far(len(lines), len(ready), "priced", e)
                 return printing.later(request, e, known, whose, priced=prices.kept)
-            raise Refused("%s: %s" % (label, e))
+            return printing.gave_up(request, Refused("%s: %s" % (label, e)), whose, priced=prices.kept)
         if currency not in (None, priced["currency"]):
             raise printing.Unanswered("X3D priced one part in %s and another in %s" % (currency, priced["currency"]))
         currency = priced["currency"]
@@ -343,6 +344,7 @@ def quote(request: dict) -> dict:
         "price": total / 100.0,
         "prices": {name: line["p"] / 100.0 for name, line in zip(printing.names_of(request), lines)},
         "currency": currency,
+        "expire": record["t"] + QUOTE_HOURS * 3600,
         "cartId": printing.encode_quote(QUOTE_PREFIX, record),
         "message": message,
     }
@@ -380,10 +382,10 @@ def order(request: dict) -> dict:
     before too, where the orders are more than X3D takes in one.
     """
     allowed = printing.agreed(request)
-    api = connect(request.get("parameters") or {})
+    api = connect(request.get("parameters") or {}, waits=not printing.non_blocking(request))
     known = printing.resumed(request, printing.fingerprint(api.key))
     placed = list(known.get("placed") or [])
-    before = (request.get("resume") or {}).get("placed")
+    before = (request.get("state") or {}).get("placed")
     if before and not placed:
         raise Refused(
             "%s were ordered with another X3D key, and stand: see %s/profile"
@@ -423,7 +425,7 @@ def go_on(request: dict, allowed, api, known: dict, placed: list) -> dict:
         )
         return {"dryRun": True, "total": total / 100.0, "currency": currency, "message": said}
 
-    prices = Prices(api, request, known, QUOTE_HOURS)
+    prices = Prices(api, known, QUOTE_HOURS)
     priced = []
     for line in record["l"]:
         try:
@@ -457,7 +459,7 @@ def go_on(request: dict, allowed, api, known: dict, placed: list) -> dict:
         except Refused as e:
             # A card X3D could not charge ten times is not mended by waiting.
             hopeless = isinstance(e, printing.ApiError) and e.code == "too_many_unpaid_orders"
-            if printing.can_wait(request) and printing.wait_after(e) is not None and not hopeless:
+            if printing.goes_on(request, e) and not hopeless:
                 said = so_far(len(placed), len(priced), "ordered", e)
                 if placed:
                     said += " (%s)" % ", ".join(one["code"] for one in placed)
@@ -569,6 +571,8 @@ def unknown(api, e) -> Refused:
 def undo(api, placed: list) -> str:
     """Cancel what was ordered before something went wrong, and say how that went, as the end of a sentence."""
     said = []
+    # Nobody comes back to cancel an order: what it takes is waited for here.
+    api.waits = True
     for one in placed:
         if not one["paid"]:
             said.append("%s was not paid for, so it is not printed" % one["code"])
@@ -624,9 +628,9 @@ if "request" in globals():
     elif __name__ == "test":
         output = test(request)  # noqa: F821
     elif __name__ == "quote":
-        output = quote(request)  # noqa: F821
+        output = printing.answered(request, lambda: quote(request))  # noqa: F821
     elif __name__ == "order":
-        output = order(request)  # noqa: F821
+        output = printing.answered(request, lambda: order(request))  # noqa: F821
     elif __name__ == "login":
         output = {"result": login(request, partcad_login)}  # noqa: F821
     else:

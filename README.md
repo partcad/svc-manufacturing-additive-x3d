@@ -10,7 +10,7 @@ not](#what-has-been-checked-and-what-has-not) before you order.
 ```shell
 pc qual test -f manufacturability bracket   # would X3D print it?
 pc login x3d                                # takes an API key of your account
-pc supply quote -p x3d bracket#2            # X3D's own price, postage included
+pc supply quote -p x3d bracket#2 --wait     # X3D's own price, postage included
 pc supply order -p x3d <the quote's id>     # shows the total, and asks
 ```
 
@@ -50,15 +50,15 @@ The package declares every colour X3D stocks, under the name X3D sells it by, an
 parts:
   knob:
     parameters:
-      color: {type: string, default: "//x3d:silk-gold"}
+      color: {type: string, default: "x3d:silk-gold"}
 ```
 
-The colour is given by its full name: `//x3d` is this package, imported as `x3d` by the package PartCAD runs in. A part
-that is not the print of another (`source:`) and says `x3d:silk-gold` instead is compared as it is written, matches nothing,
-and is quoted by nobody, without a word.
+`x3d` is this package, imported as `x3d` by the package of the part. PartCAD 0.10.168 and before compares the name as it
+is written, and needs the full one: `//x3d:silk-gold`, where `x3d` is imported by the package PartCAD runs in.
 
 A plain `red` or `black` is taken as well where X3D has one, though PartCAD counts it as a picture and not a colour that
-can be had. A colour is only offered in the materials X3D stocks it in: silk gold is a PLA.
+can be had. A colour is only offered in the materials X3D stocks it in: silk gold is a PLA. Where X3D has no such colour,
+`pc supply quote -p x3d` says so and names those it has.
 
 ## Ordering
 
@@ -71,14 +71,29 @@ can be had. A colour is only offered in the materials X3D stocks it in: silk gol
   that went for each.
 * Ordering the same quote twice is one order: each is asked for under a name made of the quote. So an order that was
   cancelled needs a new quote.
-* **X3D gives 30 prices an hour** to an account, starting anew on the hour, and prices one model at a time. A cart that
-  needs more takes until the next hour: `pc supply quote` says how far it is and when it goes on, waits, and asks for
-  the rest alone. Ctrl-C stops it, and `--no-wait` fails instead of waiting. The editor's Buy tab fills in the same way.
+* **X3D gives 30 prices an hour** to an account, starting anew on the hour, and prices one model at a time: see below.
 * Each different part takes two of those: one to quote it, and one as it is ordered, to hold the order to the total you
   agreed to. An order within the hour of its quote shows you that quote's total, and asks for no price for that.
-* X3D takes 120 orders an hour, 30 with a test key. An order of more parts than that waits in the same way, and what is
-  ordered by then stands: if you stop it there, order the same quote again, which orders nothing twice.
-* A PartCAD that cannot wait yet is told why there is no quote, and when X3D gives prices again.
+* X3D takes 120 orders an hour, 30 with a test key. An order of more parts than that needs `pc supply order --wait`, which
+  goes on the next hour; without it nothing is ordered. What is ordered by then stands: if you stop it there, order the
+  same quote again, which orders nothing twice.
+
+## A quote that is not there yet
+
+`quote` waits for nothing. It answers with what there is and one of four statuses, and PartCAD keeps that in your shop:
+
+| Status       | When                                                                             | What next                       |
+| ------------ | -------------------------------------------------------------------------------- | ------------------------------- |
+| `completed`  | every part has its price; X3D holds it for a day, and so does PartCAD            | order it                        |
+| `pending`    | X3D is still slicing a part, or has given the prices it gives in an hour         | ask again when it says          |
+| `connecting` | X3D did not answer                                                               | ask again in half a minute      |
+| `failed`     | there is no key, or X3D will not print one of the parts                          | put it right, and ask again     |
+
+Asking again is the same command, or `pc supply quote --request-id <id>`, or "Resume" in the editor's Quotes view. It asks
+X3D only for the prices there are not yet. `--wait` does that until the quote is there, which for a cart of more than
+30 different parts is past the hour.
+
+PartCAD 0.10.168 and before waits instead, or says why there is no quote.
 
 ## Parameters
 

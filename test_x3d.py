@@ -262,8 +262,8 @@ def test_a_model_still_being_weighed_is_asked_about_again(service, there, cart, 
     waited = []
     connect = x3d.connect
 
-    def patient(parameters):
-        api = connect(parameters)
+    def patient(parameters, waits=True):
+        api = connect(parameters, waits)
         api.sleep = waited.append
         return api
 
@@ -467,16 +467,16 @@ def prices_asked(service):
 
 def test_a_cart_of_more_than_an_hours_prices_goes_on_the_next_hour(service, there, cart, step):
     allowed = rationed(service, "POST /api/print/quotes", there.quote, [2])
-    request = dict(of_different_sizes(cart(parts=("a", "b", "c")), step), canWait=True)
+    request = dict(of_different_sizes(cart(parts=("a", "b", "c")), step), nonBlocking=True)
     said = x3d.quote(request)
-    assert said["retryAfter"] == 720.0 and "price" not in said
+    assert (said["status"], said["retryAfter"]) == ("pending", 720.0) and "price" not in said
     assert said["message"] == "2 of 3 priced, and X3D gives 30 prices an hour"
     # What it hands back is plain, says nothing of the key, and is all it needs.
-    known = json.loads(json.dumps(said["resume"]))
+    known = json.loads(json.dumps(said["state"]))
     assert KEY not in json.dumps(known)
 
     allowed.append(5)
-    quoted = x3d.quote(dict(request, resume=known))
+    quoted = x3d.quote(dict(request, state=known))
     assert quoted["price"] == 51.0 and quoted["prices"] == {"//here:%s" % name: 17.0 for name in "abc"}
     # One price each, and the one that was refused.
     assert prices_asked(service) == 4
@@ -489,25 +489,73 @@ def test_somebody_who_cannot_wait_is_told_when_x3d_has_prices_again(service, the
         x3d.quote(cart())
 
 
+def test_a_model_x3d_is_still_slicing_is_not_waited_for(service, there, cart):
+    service.routes["POST /api/print/quotes"] = (
+        409,
+        {"code": "still_weighing", "error": "Slicing."},
+        {"Retry-After": "7"},
+    )
+    began = time.monotonic()
+    said = x3d.quote(dict(cart(), nonBlocking=True))
+    assert (said["status"], said["retryAfter"], said["message"]) == ("pending", 7.0, "0 of 1 priced")
+    assert time.monotonic() - began < 5 and prices_asked(service) == 1
+
+
+def test_x3d_that_is_not_there_is_tried_again_with_what_it_said_before(service, there, cart, step):
+    allowed = rationed(service, "POST /api/print/quotes", there.quote, [1])
+    request = dict(of_different_sizes(cart(parts=("a", "b")), step), nonBlocking=True)
+    known = x3d.quote(request)["state"]
+    service.routes["POST /api/print/quotes"] = (503, {"error": "Down for maintenance."})
+    said = x3d.quote(dict(request, state=known))
+    assert (said["status"], said["retryAfter"], said["state"]) == ("connecting", 30.0, known)
+    assert said["message"] == "1 of 2 priced: X3D refused: Down for maintenance. (503)"
+    # And one whose name leads nowhere.
+    gone = dict(request["parameters"], apiUrl="http://127.0.0.1:9")
+    said = x3d.quote(dict(request, state=known, parameters=gone))
+    assert said["status"] == "connecting" and "127.0.0.1 did not answer" in said["message"]
+    assert allowed == [0]
+
+
+def test_a_part_x3d_refuses_does_not_lose_the_price_of_the_one_before(service, there, cart, step):
+    request = dict(of_different_sizes(cart(parts=("a", "b")), step), nonBlocking=True)
+    good = there.quote
+
+    def once(asked):
+        service.routes["POST /api/print/quotes"] = (400, {"code": "bad_model", "error": "It has a hole."})
+        return good(asked)
+
+    service.routes["POST /api/print/quotes"] = once
+    said = x3d.quote(request)
+    assert (said["status"], said["error"]) == ("failed", "b: X3D refused: It has a hole. (bad_model)")
+    service.routes["POST /api/print/quotes"] = good
+    assert x3d.quote(dict(request, state=said["state"]))["price"] == 34.0
+    assert prices_asked(service) == 3
+
+
+def test_a_quote_says_until_when_it_is_one(service, there, cart):
+    quoted = x3d.quote(cart())
+    assert abs(quoted["expire"] - time.time() - 24 * 3600) < 60
+
+
 def test_what_another_account_was_told_is_no_price_of_this_one(service, there, cart):
     allowed = rationed(service, "POST /api/print/quotes", there.quote, [1])
-    request = dict(cart(parts=("a",)), canWait=True)
+    request = dict(cart(parts=("a",)), nonBlocking=True)
     request["cart"]["parts"]["//here:b"] = dict(request["cart"]["parts"]["//here:a"], count=2)
-    known = x3d.quote(request)["resume"]
+    known = x3d.quote(request)["state"]
     allowed.append(5)
-    mine = dict(request, parameters=dict(request["parameters"], apiKey="x3d_live_other"), resume=known)
+    mine = dict(request, parameters=dict(request["parameters"], apiKey="x3d_live_other"), state=known)
     x3d.quote(mine)
     assert prices_asked(service) == 4
 
 
 def test_prices_that_are_half_a_day_old_are_asked_for_again(service, there, cart, step, monkeypatch):
     allowed = rationed(service, "POST /api/print/quotes", there.quote, [1])
-    request = dict(of_different_sizes(cart(parts=("a", "b")), step), canWait=True)
-    known = x3d.quote(request)["resume"]
+    request = dict(of_different_sizes(cart(parts=("a", "b")), step), nonBlocking=True)
+    known = x3d.quote(request)["state"]
     allowed.append(5)
     later_on(monkeypatch, 13 * 3600)
     monkeypatch.setattr(printing, "LASTS", 14 * 3600.0)
-    x3d.quote(dict(request, resume=known))
+    x3d.quote(dict(request, state=known))
     assert prices_asked(service) == 4
 
 
@@ -520,7 +568,7 @@ def test_two_parts_that_are_one_model_are_one_price_and_two_orders(service, ther
 
 def test_a_cart_there_is_no_time_for_goes_on_at_once(service, there, cart, monkeypatch):
     monkeypatch.setattr(printing, "LASTS", 40.0)
-    said = x3d.quote(dict(cart(), canWait=True))
+    said = x3d.quote(dict(cart(), nonBlocking=True))
     assert said["retryAfter"] == 1.0 and said["message"] == "0 of 1 priced" and not service.asked
 
 
@@ -528,25 +576,25 @@ def test_an_order_waits_for_the_prices_it_is_checked_at_and_orders_nothing_befor
     request = of_different_sizes(cart(parts=("a", "b")), step)
     quoted = x3d.quote(request)
     allowed = rationed(service, "POST /api/print/quotes", there.quote, [1])
-    asked = ordering(request, quoted, maxTotal=34.0, currency="USD", canWait=True)
+    asked = ordering(request, quoted, maxTotal=34.0, currency="USD", nonBlocking=True)
     said = x3d.order(asked)
     assert said["message"] == "1 of 2 priced, and X3D gives 30 prices an hour. Nothing is ordered yet"
     assert not service.requests("POST", "/api/print/orders")
     allowed.append(1)
-    assert x3d.order(dict(asked, resume=said["resume"]))["orderId"] == "X3D-1, X3D-2"
+    assert x3d.order(dict(asked, state=said["state"]))["orderId"] == "X3D-1, X3D-2"
 
 
 def test_a_cart_of_more_than_an_hours_orders_goes_on_the_next_hour(service, there, cart):
     request = cart(parts=("a", "b", "c"))
     quoted = x3d.quote(request)
     allowed = rationed(service, "POST /api/print/orders", there.order, [2])
-    asked = ordering(request, quoted, maxTotal=51.0, currency="USD", canWait=True)
+    asked = ordering(request, quoted, maxTotal=51.0, currency="USD", nonBlocking=True)
     said = x3d.order(asked)
     assert said["retryAfter"] == 720.0
     assert said["message"] == "2 of 3 ordered, and X3D takes no more this hour (X3D-1, X3D-2)"
     before = prices_asked(service)
     allowed.append(1)
-    done = x3d.order(dict(asked, resume=json.loads(json.dumps(said["resume"]))))
+    done = x3d.order(dict(asked, state=json.loads(json.dumps(said["state"]))))
     assert (done["orderId"], done["total"]) == ("X3D-1, X3D-2, X3D-3", 51.0)
     # Two, the one that was refused, and that one again. And no price asked for twice.
     assert len(service.requests("POST", "/api/print/orders")) == 4 and prices_asked(service) == before
@@ -556,15 +604,15 @@ def test_orders_of_the_hour_before_one_that_failed_are_cancelled(service, there,
     request = cart(parts=("a", "b"))
     quoted = x3d.quote(request)
     rationed(service, "POST /api/print/orders", there.order, [1])
-    asked = ordering(request, quoted, maxTotal=34.0, currency="USD", canWait=True)
-    known = x3d.order(asked)["resume"]
+    asked = ordering(request, quoted, maxTotal=34.0, currency="USD", nonBlocking=True)
+    known = x3d.order(asked)["state"]
     service.routes["POST /api/print/orders"] = (402, {"code": "over_limit", "error": "Over the month's limit."})
     with pytest.raises(Refused, match="b: X3D refused: Over the month's limit.*X3D-1 was cancelled"):
-        x3d.order(dict(asked, resume=known))
+        x3d.order(dict(asked, state=known))
     # And one there is no key for any more is not left unsaid.
     other = dict(asked["parameters"], apiKey="x3d_live_other")
     with pytest.raises(Refused, match="X3D-1 were ordered with another X3D key, and stand"):
-        x3d.order(dict(asked, resume=known, parameters=other))
+        x3d.order(dict(asked, state=known, parameters=other))
 
 
 def test_an_order_nobody_can_wait_for_is_cancelled(service, there, cart):
@@ -581,7 +629,7 @@ def test_a_card_that_is_not_charged_is_not_waited_for(service, there, cart):
     unpaid = {"code": "too_many_unpaid_orders", "error": "Pay the ones you have."}
     service.routes["POST /api/print/orders"] = (429, unpaid, {"Retry-After": "900"})
     with pytest.raises(Refused, match="Pay the ones you have.*Nothing was ordered"):
-        x3d.order(ordering(request, quoted, maxTotal=17.0, currency="USD", canWait=True))
+        x3d.order(ordering(request, quoted, maxTotal=17.0, currency="USD", nonBlocking=True))
 
 
 class Browser:
