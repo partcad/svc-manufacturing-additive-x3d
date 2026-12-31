@@ -467,7 +467,9 @@ class _SecureRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not secure(newurl):
-            raise Refused("%s sends it on to an address that is not https" % urllib.parse.urlsplit(req.full_url).hostname)
+            raise Refused(
+                "%s sends it on to an address that is not https" % urllib.parse.urlsplit(req.full_url).hostname
+            )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -577,9 +579,7 @@ class Api:
         request = urllib.request.Request(address, data=data, method=method, headers=headers)
         try:
             try:
-                with (opener or self.storage).open(
-                    request, timeout=max(1.0, min(self.timeout, self.left()))
-                ) as answer:
+                with (opener or self.storage).open(request, timeout=max(1.0, min(self.timeout, self.left()))) as answer:
                     return answer.status, answer.headers, answer.read(limit)
             except urllib.error.HTTPError as e:
                 with e:
