@@ -118,6 +118,16 @@ Run against X3D itself on 30 December 2026, with a test key and PartCAD 0.10.166
 * orders: of one part, of two parts as two orders, and of one quote twice, which made one order;
 * cancelling them, after which the same quote is refused rather than taken for ordered.
 
+And on 31 December 2026, with the quotes that a shop keeps (PartCAD's pull request 1154):
+
+* a quote of an assembly of three different parts, answered from the shop when it was asked for again, and asked anew with
+  `--refresh`;
+* a quote of 32 different parts, which is more than X3D prices in an hour: it stopped at 18, said when to go on, and with
+  `--wait` went on by itself and was complete 23 seconds after the hour;
+* its order, which was three, the same quote again, which made no more, and again once they were cancelled, which was
+  refused;
+* replacing the key with `pc login --set`, and a wrong one, which was refused and did not take the place of the right one.
+
 **No live key was used**, so paying by card and by a payment link are written from X3D's documentation alone, and
 **nothing has been printed**: whether a print comes out as the analysis says is not known. Of the colours, black, silk
 gold, desert sand CF, teal green and clear purple were asked for; the others are the ones X3D's documentation listed on 29
